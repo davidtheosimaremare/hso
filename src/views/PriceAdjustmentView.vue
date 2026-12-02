@@ -38,7 +38,8 @@ import {
   Columns3,
   RotateCcw,
   Eye,
-  EyeOff
+  EyeOff,
+  ClipboardList
 } from 'lucide-vue-next'
 
 // --- ACCURATE ITEMS COMPOSABLE ---
@@ -170,10 +171,171 @@ const isUploading = ref(false)
 const isManualModalOpen = ref(false)
 const isEditModalOpen = ref(false)
 const isBulkModalOpen = ref(false)
+const isBulkPasteModalOpen = ref(false)
 const isHistoryModalOpen = ref(false)
 const isSubmittingSingle = ref({}) // map of row id -> boolean
 const isBulkSubmitting = ref(false)
 const bulkProgress = ref({ current: 0, total: 0, percent: 0 })
+
+// --- BULK PASTE / INPUT MASAL STATE ---
+const bulkPasteText = ref('')
+const bulkApplyMarkup = ref(true) // Default aktif: terapkan kenaikan +4,545%
+
+const bulkPasteRows = computed(() => {
+  const rawText = bulkPasteText.value || ''
+  if (!rawText.trim()) return []
+
+  const skuMap = new Map()
+  const cleanSkuMap = new Map()
+  for (const p of catalogProducts.value) {
+    skuMap.set(p.sku, p)
+    if (p.cleanSku) cleanSkuMap.set(p.cleanSku, p)
+  }
+
+  const lines = rawText.split(/\r?\n/)
+  const results = []
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line) continue
+
+    // Split by tab, semicolon, comma, or multiple spaces (or last whitespace before price)
+    let rawSku = ''
+    let rawPriceStr = ''
+
+    if (line.includes('\t')) {
+      const parts = line.split('\t').map(s => s.trim()).filter(Boolean)
+      rawSku = parts[0] || ''
+      rawPriceStr = parts[parts.length - 1] || ''
+      if (parts.length === 1) rawPriceStr = ''
+    } else if (line.includes(';')) {
+      const parts = line.split(';').map(s => s.trim()).filter(Boolean)
+      rawSku = parts[0] || ''
+      rawPriceStr = parts[parts.length - 1] || ''
+      if (parts.length === 1) rawPriceStr = ''
+    } else if (line.includes(',')) {
+      // Split on first comma so prices like 1,500,000 or 150000,50 stay intact
+      const commaIdx = line.indexOf(',')
+      rawSku = line.slice(0, commaIdx).trim()
+      rawPriceStr = line.slice(commaIdx + 1).trim()
+    } else {
+      const parts = line.split(/\s+/)
+      if (parts.length >= 2) {
+        rawSku = parts[0]
+        rawPriceStr = parts.slice(1).join('')
+      } else {
+        rawSku = parts[0]
+        rawPriceStr = ''
+      }
+    }
+
+    const upperSku = rawSku.toUpperCase()
+    const cleanSku = cleanPartNumber(upperSku)
+    const inputPrice = parsePrice(rawPriceStr)
+    const matchedProduct = skuMap.get(upperSku) || cleanSkuMap.get(cleanSku) || null
+
+    // Hitung harga final sesuai toggle konsep kenaikan +4,545%
+    const finalPrice = inputPrice > 0
+      ? (bulkApplyMarkup.value ? Math.round(inputPrice * 1.04545) : inputPrice)
+      : 0
+
+    let status = 'UNMATCHED'
+    let diffVsActive = 0
+    let diffVsActivePercent = 0
+
+    if (matchedProduct) {
+      if (inputPrice <= 0) {
+        status = 'NO_PRICE'
+      } else if (finalPrice === matchedProduct.activePrice) {
+        status = 'SAME'
+      } else {
+        status = 'CHANGED'
+        diffVsActive = finalPrice - matchedProduct.activePrice
+        diffVsActivePercent = matchedProduct.activePrice > 0
+          ? Math.round((diffVsActive / matchedProduct.activePrice) * 1000) / 10
+          : 0
+      }
+    }
+
+    results.push({
+      lineNo: i + 1,
+      rawSku: upperSku,
+      inputPrice,
+      finalPrice,
+      matchedProduct,
+      status,
+      diffVsActive,
+      diffVsActivePercent
+    })
+  }
+
+  return results
+})
+
+const bulkPasteStats = computed(() => {
+  const rows = bulkPasteRows.value
+  return {
+    total: rows.length,
+    matched: rows.filter(r => r.matchedProduct).length,
+    changed: rows.filter(r => r.status === 'CHANGED').length,
+    same: rows.filter(r => r.status === 'SAME').length,
+    unmatched: rows.filter(r => r.status === 'UNMATCHED').length,
+    noPrice: rows.filter(r => r.status === 'NO_PRICE').length
+  }
+})
+
+const applyBulkPasteToTable = (openSubmitAfter = false) => {
+  const changedRows = bulkPasteRows.value.filter(r => r.status === 'CHANGED' && r.matchedProduct && r.finalPrice > 0)
+  const sameRows = bulkPasteRows.value.filter(r => r.status === 'SAME' && r.matchedProduct)
+  const unmatchedRows = bulkPasteRows.value.filter(r => r.status === 'UNMATCHED')
+
+  if (changedRows.length === 0 && sameRows.length === 0) {
+    showToast('Tidak ada item valid dengan perubahan harga untuk diterapkan.', 'error')
+    return
+  }
+
+  for (const row of changedRows) {
+    const target = row.matchedProduct
+    target.pendingNewPrice = row.finalPrice
+    target.hasPendingChange = true
+    target.syncStatus = 'READY_TO_SUBMIT'
+    target.excelStatus = 'DIFFERENT'
+
+    const diff = calculateDiff(target.defaultPrice, row.finalPrice)
+    target.diffAmount = diff.diffAmount
+    target.diffPercent = diff.diffPercent
+    target.priceStatus = row.finalPrice > target.defaultPrice ? 'UP' : row.finalPrice < target.defaultPrice ? 'DOWN' : 'SAME'
+  }
+
+  for (const row of sameRows) {
+    const target = row.matchedProduct
+    target.hasPendingChange = false
+    target.pendingNewPrice = null
+    target.excelStatus = 'SAME'
+    target.syncStatus = 'SYNCED'
+  }
+
+  if (unmatchedRows.length > 0) {
+    pendingExcelUnmatched.value = unmatchedRows.map(r => ({
+      sku: r.rawSku,
+      cleanSku: cleanPartNumber(r.rawSku),
+      newPrice: r.finalPrice || r.inputPrice,
+      oldPrice: 0
+    }))
+  }
+
+  isBulkPasteModalOpen.value = false
+
+  if (changedRows.length > 0) {
+    priceStatusFilter.value = 'NEED_SUBMIT'
+    showToast(`${changedRows.length} item berhasil dimasukkan ke daftar Siap Submit${sameRows.length > 0 ? `, ${sameRows.length} item harganya sama` : ''}.`, 'success')
+    if (openSubmitAfter) {
+      openBulkModal()
+    }
+  } else {
+    showToast(`Semua ${sameRows.length} item yang cocok harganya sudah sama dengan harga aktif saat ini.`, 'info')
+  }
+}
 
 // --- EDIT ITEM STATE ---
 const editingItem = ref(null)
@@ -1059,6 +1221,16 @@ onUnmounted(() => {
             <span>{{ isRefreshingAccurate ? 'Memperbarui...' : 'Refresh Accurate' }}</span>
           </button>
 
+          <!-- Input Masal (Paste SKU + Harga) -->
+          <button
+            @click="isBulkPasteModalOpen = true"
+            class="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors shadow-sm"
+            title="Paste daftar SKU & Harga langsung untuk preview perbandingan sebelum adjustment"
+          >
+            <ClipboardList class="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+            <span>Input Masal (Paste)</span>
+          </button>
+
           <!-- Download Template Semua Produk -->
           <button
             @click="downloadAllProductsTemplate"
@@ -1755,6 +1927,259 @@ onUnmounted(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- MODAL: BULK PASTE & LIVE PREVIEW -->
+    <div
+      v-if="isBulkPasteModalOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm"
+    >
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-6xl w-full p-6 shadow-2xl flex flex-col max-h-[90vh] space-y-4">
+        <!-- Modal Header -->
+        <div class="flex items-start justify-between gap-4 pb-3 border-b border-slate-100 dark:border-slate-800 shrink-0">
+          <div class="flex items-center gap-3">
+            <div class="p-2.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 rounded-xl border border-indigo-100 dark:border-indigo-900/50">
+              <ClipboardList class="w-5 h-5" />
+            </div>
+            <div>
+              <h3 class="text-base font-bold text-slate-900 dark:text-white">
+                Input Masal Penyesuaian Harga (Bulk Preview)
+              </h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Tempel (paste) daftar <span class="font-mono font-semibold text-slate-700 dark:text-slate-300">SKU</span> dan <span class="font-mono font-semibold text-slate-700 dark:text-slate-300">Harga</span> di sampingnya (dari Excel / ketik langsung). Detail harga sebelumnya &amp; preview kenaikan akan muncul otomatis.
+              </p>
+            </div>
+          </div>
+          <button
+            @click="isBulkPasteModalOpen = false"
+            class="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <X class="w-5 h-5" />
+          </button>
+        </div>
+
+        <!-- Input Area & Markup Toggle -->
+        <div class="space-y-2.5 shrink-0">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <label class="text-xs font-bold text-slate-700 dark:text-slate-300">
+              Daftar SKU &amp; Harga Baru (1 item per baris, pisahkan dengan Tab / Spasi / Koma)
+            </label>
+
+            <label class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                v-model="bulkApplyMarkup"
+                class="w-3.5 h-3.5 rounded text-emerald-600 focus:ring-emerald-500 border-emerald-300"
+              />
+              <span class="text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                Terapkan kenaikan +4,545% pada harga input
+              </span>
+            </label>
+          </div>
+
+          <textarea
+            v-model="bulkPasteText"
+            rows="5"
+            placeholder="Contoh (bisa langsung copy-paste 2 kolom dari Excel):&#10;5SL6106-7CC	125000&#10;3VA1110-4ED32-0AA0	2450000&#10;6ES7515-2AN03-0AB0, 38500000"
+            class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-y min-h-[100px]"
+          ></textarea>
+
+          <!-- Summary Pills -->
+          <div v-if="bulkPasteStats.total > 0" class="flex flex-wrap items-center gap-2 text-[11px]">
+            <span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
+              Total Input: {{ bulkPasteStats.total }} baris
+            </span>
+            <span class="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-bold">
+              Berubah (Siap Update): {{ bulkPasteStats.changed }}
+            </span>
+            <span class="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-semibold">
+              Sama: {{ bulkPasteStats.same }}
+            </span>
+            <span v-if="bulkPasteStats.unmatched > 0" class="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-semibold">
+              Belum di Accurate: {{ bulkPasteStats.unmatched }}
+            </span>
+            <span v-if="bulkPasteStats.noPrice > 0" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-500 font-medium">
+              Tanpa Harga: {{ bulkPasteStats.noPrice }}
+            </span>
+          </div>
+        </div>
+
+        <!-- Live Preview Table -->
+        <div class="flex-1 overflow-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+          <div v-if="bulkPasteRows.length === 0" class="py-12 text-center text-slate-400">
+            <ClipboardList class="w-8 h-8 mx-auto mb-2 opacity-50" />
+            <p class="text-xs font-medium">Tempel atau ketik SKU &amp; harga di kotak atas untuk melihat preview perbandingan harga secara langsung.</p>
+          </div>
+
+          <table v-else class="w-full text-left border-collapse text-xs">
+            <thead class="bg-slate-50 dark:bg-slate-800/80 text-slate-500 uppercase tracking-wider text-[10px] sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700">
+              <tr>
+                <th class="py-2.5 px-3 text-center w-10">#</th>
+                <th class="py-2.5 px-3 min-w-[200px]">SKU &amp; Nama Barang</th>
+                <th class="py-2.5 px-3 text-right min-w-[180px]">Detail Harga Sebelumnya</th>
+                <th class="py-2.5 px-3 text-right min-w-[120px]">Harga Input</th>
+                <th class="py-2.5 px-3 text-right min-w-[140px]">
+                  Preview Final
+                  <span v-if="bulkApplyMarkup" class="block text-[9px] font-normal lowercase text-emerald-600">(+4,545%)</span>
+                </th>
+                <th class="py-2.5 px-3 text-right min-w-[130px]">Selisih vs Aktif</th>
+                <th class="py-2.5 px-3 text-center min-w-[110px]">Status</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              <tr
+                v-for="(row, idx) in bulkPasteRows"
+                :key="`${row.rawSku}-${idx}`"
+                class="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                :class="row.status === 'UNMATCHED' ? 'bg-rose-50/30 dark:bg-rose-950/10' : row.status === 'CHANGED' ? 'bg-amber-50/20 dark:bg-amber-950/10' : ''"
+              >
+                <td class="py-2.5 px-3 text-center font-mono text-slate-400">{{ idx + 1 }}</td>
+
+                <!-- SKU & Nama -->
+                <td class="py-2.5 px-3">
+                  <div class="font-mono font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <span>{{ row.rawSku }}</span>
+                    <span
+                      v-if="row.matchedProduct?.isReadyStock"
+                      class="px-1.5 py-0.2 text-[9px] font-sans font-bold rounded bg-teal-50 text-teal-700 border border-teal-200"
+                    >
+                      Ready {{ row.matchedProduct.stockQty }}
+                    </span>
+                  </div>
+                  <div v-if="row.matchedProduct" class="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1 mt-0.5">
+                    {{ row.matchedProduct.itemName }}
+                  </div>
+                  <div v-else class="text-[11px] text-rose-500 font-medium mt-0.5">
+                    SKU tidak ditemukan di katalog Accurate
+                  </div>
+                </td>
+
+                <!-- Detail Harga Sebelumnya -->
+                <td class="py-2.5 px-3 text-right font-mono">
+                  <template v-if="row.matchedProduct">
+                    <div class="text-[11px] text-slate-500">
+                      <span class="font-sans text-[10px] text-slate-400 mr-1">Def:</span>
+                      {{ formatRupiah(row.matchedProduct.defaultPrice) }}
+                    </div>
+                    <div v-if="row.matchedProduct.adjustedPrice" class="text-[11px] text-emerald-600 dark:text-emerald-400">
+                      <span class="font-sans text-[10px] text-slate-400 mr-1">Adj:</span>
+                      {{ formatRupiah(row.matchedProduct.adjustedPrice) }}
+                    </div>
+                    <div class="text-xs font-bold text-slate-900 dark:text-white mt-0.5">
+                      <span class="font-sans text-[10px] font-medium text-indigo-500 mr-1">Aktif:</span>
+                      {{ formatRupiah(row.matchedProduct.activePrice) }}
+                    </div>
+                  </template>
+                  <span v-else class="text-slate-400">-</span>
+                </td>
+
+                <!-- Harga Input -->
+                <td class="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
+                  {{ row.inputPrice > 0 ? formatRupiah(row.inputPrice) : '-' }}
+                </td>
+
+                <!-- Preview Final -->
+                <td class="py-2.5 px-3 text-right font-mono font-bold">
+                  <span
+                    v-if="row.finalPrice > 0"
+                    :class="row.status === 'CHANGED' ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-300'"
+                  >
+                    {{ formatRupiah(row.finalPrice) }}
+                  </span>
+                  <span v-else class="text-slate-400">-</span>
+                </td>
+
+                <!-- Selisih vs Aktif -->
+                <td class="py-2.5 px-3 text-right font-mono">
+                  <template v-if="row.status === 'CHANGED'">
+                    <div
+                      class="font-bold flex items-center justify-end gap-1"
+                      :class="row.diffVsActive > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-sky-600 dark:text-sky-400'"
+                    >
+                      <TrendingUp v-if="row.diffVsActive > 0" class="w-3 h-3" />
+                      <TrendingDown v-else class="w-3 h-3" />
+                      <span>{{ row.diffVsActive > 0 ? '+' : '' }}{{ formatRupiah(row.diffVsActive) }}</span>
+                    </div>
+                    <div
+                      class="text-[10px] font-semibold"
+                      :class="row.diffVsActive > 0 ? 'text-emerald-500' : 'text-sky-500'"
+                    >
+                      {{ row.diffVsActivePercent > 0 ? '+' : '' }}{{ row.diffVsActivePercent }}%
+                    </div>
+                  </template>
+                  <span v-else class="text-slate-400">-</span>
+                </td>
+
+                <!-- Status -->
+                <td class="py-2.5 px-3 text-center">
+                  <span
+                    v-if="row.status === 'CHANGED'"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200"
+                  >
+                    Berubah
+                  </span>
+                  <span
+                    v-else-if="row.status === 'SAME'"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                  >
+                    <Check class="w-2.5 h-2.5" />
+                    Sama
+                  </span>
+                  <span
+                    v-else-if="row.status === 'NO_PRICE'"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-500"
+                  >
+                    Tanpa Harga
+                  </span>
+                  <span
+                    v-else
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200"
+                  >
+                    Tidak Ada
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Footer -->
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 shrink-0">
+          <button
+            v-if="bulkPasteText.trim()"
+            @click="bulkPasteText = ''"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+          >
+            <Trash2 class="w-3.5 h-3.5" />
+            <span>Bersihkan Input</span>
+          </button>
+          <div v-else></div>
+
+          <div class="flex items-center gap-2">
+            <button
+              @click="isBulkPasteModalOpen = false"
+              class="px-4 py-2 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Batal
+            </button>
+            <button
+              @click="applyBulkPasteToTable(false)"
+              :disabled="bulkPasteStats.changed === 0"
+              class="px-4 py-2 text-xs font-semibold rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              Terapkan ke Tabel ({{ bulkPasteStats.changed }})
+            </button>
+            <button
+              @click="applyBulkPasteToTable(true)"
+              :disabled="bulkPasteStats.changed === 0"
+              class="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-sm"
+            >
+              <Send class="w-3.5 h-3.5" />
+              <span>Terapkan &amp; Submit Masal</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 
