@@ -2331,6 +2331,24 @@ const fetchDetail = async (skipHpoSync = false, showLoader = true) => {
             qty_to_order = qty_order;
         }
 
+        const unit_price = Number(item.unitPrice) || 0
+        const rawDiscStr = item.itemDiscPercent !== undefined && item.itemDiscPercent !== null ? String(item.itemDiscPercent).trim() : ''
+        const disc_percent = (rawDiscStr && rawDiscStr !== '0' && rawDiscStr !== '0.0') ? rawDiscStr : ''
+        const disc_cash = Number(item.itemCashDiscount) || 0
+        let total_price = Number(item.totalPrice)
+        if (isNaN(total_price) || (total_price === 0 && unit_price > 0 && qty_order > 0)) {
+          let net = unit_price * qty_order
+          if (disc_percent) {
+            const parts = disc_percent.split('+').map(p => parseFloat(p.trim())).filter(n => !isNaN(n) && n > 0)
+            for (const pct of parts) {
+              net = net * (1 - pct / 100)
+            }
+          }
+          total_price = Math.max(0, net - disc_cash)
+        }
+
+        const net_unit_price = qty_order > 0 ? (total_price / qty_order) : unit_price
+
         return {
           code: code,
           seq: seq,
@@ -2340,6 +2358,12 @@ const fetchDetail = async (skipHpoSync = false, showLoader = true) => {
           qty_order: qty_order,
           qty_shipped: qty_shipped,
           qty_remaining: qty_remaining,
+
+          unit_price: unit_price,
+          net_unit_price: net_unit_price,
+          disc_percent: disc_percent,
+          disc_cash: disc_cash,
+          total_price: total_price,
           
           parsed_stock_qty: isReadyAdmin ? qty_stock_admin : qty_stock_admin, // Tampilkan Angka
           qty_to_order: qty_to_order, 
@@ -6452,6 +6476,20 @@ const downloadAttachment = async (att) => {
                     <div class="text-xs text-slate-600 dark:text-slate-400 mt-0.5 font-medium leading-normal">{{ item.name }}</div>
                     <div v-if="item.admin_note" class="text-[10px] text-slate-400 italic mt-0.5 font-sans">Note: {{ item.admin_note }}</div>
                     
+                    <!-- Harga Satuan (Setelah Diskon), Diskon, & Total Harga per Barang -->
+                    <div v-if="item.unit_price > 0 || item.total_price > 0" class="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                        <span>
+                            <span class="font-medium text-slate-600 dark:text-slate-300">{{ formatCurrency(item.net_unit_price) }}</span>/{{ item.unit || 'Pcs' }}
+                        </span>
+                        <span v-if="item.disc_percent || item.disc_cash > 0" class="text-rose-500/90 dark:text-rose-400 font-medium">
+                            (Disc {{ item.disc_percent ? `${item.disc_percent}%` : formatCurrency(item.disc_cash) }})
+                        </span>
+                        <span class="text-slate-300 dark:text-slate-600">&middot;</span>
+                        <span>
+                            Total <span class="font-semibold text-slate-700 dark:text-slate-200">{{ formatCurrency(item.total_price) }}</span>
+                        </span>
+                    </div>
+
                     <!-- Catatan Admin (Internal) -->
                     <div v-if="item.logistics_note && !item.logistics_note.includes('[UNLINKED]') && !item.logistics_note.includes('Auto-synced') && !item.logistics_note.includes('Auto-created')" 
                          class="mt-2 p-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-xs flex items-start gap-1.5 shadow-2xs">
@@ -6890,6 +6928,20 @@ const downloadAttachment = async (att) => {
               <div v-if="item.admin_note" class="text-[10px] text-slate-500 bg-slate-50 dark:bg-slate-800/40 p-2 rounded-lg border border-slate-100 dark:border-slate-800/60 leading-normal">
                 <span class="font-semibold text-slate-400 block mb-0.5">Admin Note:</span>
                 {{ item.admin_note }}
+              </div>
+
+              <!-- Harga Satuan (Setelah Diskon), Diskon, & Total Harga per Barang (Mobile) -->
+              <div v-if="item.unit_price > 0 || item.total_price > 0" class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                <span>
+                  <span class="font-medium text-slate-600 dark:text-slate-300">{{ formatCurrency(item.net_unit_price) }}</span>/{{ item.unit || 'Pcs' }}
+                </span>
+                <span v-if="item.disc_percent || item.disc_cash > 0" class="text-rose-500/90 dark:text-rose-400 font-medium">
+                  (Disc {{ item.disc_percent ? `${item.disc_percent}%` : formatCurrency(item.disc_cash) }})
+                </span>
+                <span class="text-slate-300 dark:text-slate-600">&middot;</span>
+                <span>
+                  Total <span class="font-semibold text-slate-700 dark:text-slate-200">{{ formatCurrency(item.total_price) }}</span>
+                </span>
               </div>
 
               <!-- Catatan Admin (Internal) -->
