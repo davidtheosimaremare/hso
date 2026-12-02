@@ -6749,15 +6749,6 @@ const downloadAttachment = async (att) => {
                             <div class="text-amber-600 dark:text-amber-400 text-[10px] mt-0.5 font-normal">Item ditunda oleh customer</div>
                         </div>
                     </div>
-                    
-                    <!-- Admin Notes -->
-                    <div v-if="item.logistics_note && !item.logistics_note.includes('[UNLINKED]') && !item.logistics_note.includes('Auto-synced') && !item.logistics_note.includes('Auto-created')" class="text-[11px] text-amber-900 dark:text-amber-200 mt-2 p-2.5 bg-amber-50/80 dark:bg-amber-950/30 rounded-lg border border-amber-200 dark:border-amber-800/80 leading-normal shadow-2xs">
-                        <div class="font-bold text-[9px] uppercase tracking-wider text-amber-700 dark:text-amber-400 mb-0.5 flex items-center gap-1">
-                            <MessageSquare class="w-3 h-3 text-amber-600 dark:text-amber-400" />
-                            Catatan Admin:
-                        </div>
-                        <div class="whitespace-pre-line">{{ item.logistics_note }}</div>
-                    </div>
                   </TableCell>
                   
                   <TableCell class="text-right pr-6 align-top pt-3">
@@ -7188,15 +7179,6 @@ const downloadAttachment = async (att) => {
                       <div class="text-amber-800 dark:text-amber-300">⚠️ HOLD BY CUSTOMER</div>
                       <div class="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5 font-normal">Item ditunda oleh customer</div>
                     </div>
-                  </div>
-
-                  <!-- Admin Note -->
-                  <div v-if="item.logistics_note && !item.logistics_note.includes('[UNLINKED]') && !item.logistics_note.includes('Auto-synced') && !item.logistics_note.includes('Auto-created')" class="text-[11px] text-amber-900 dark:text-amber-200 p-2.5 bg-amber-50/80 dark:bg-amber-950/30 rounded-xl border border-amber-200 dark:border-amber-800/80 leading-normal">
-                    <span class="font-bold text-[9px] uppercase tracking-wider text-amber-700 dark:text-amber-400 block mb-0.5 flex items-center gap-1">
-                      <MessageSquare class="w-3 h-3 text-amber-600 dark:text-amber-400" />
-                      Catatan Admin:
-                    </span>
-                    <span class="whitespace-pre-line">{{ item.logistics_note }}</span>
                   </div>
 
                   <!-- Keterangan Kelebihan / Kekurangan Dipesan -->
