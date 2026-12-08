@@ -16,6 +16,9 @@ const PROXY_KEY = import.meta.env.VITE_HSO_PROXY_KEY || ''
  */
 export async function callAccurateProxy(endpoint, body = {}) {
   const url = `${PROXY_BASE_URL}/accurate/${endpoint}`
+  const timeoutMs = endpoint === 'create-spa' ? 55000 : 90000
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
 
   try {
     const res = await fetch(url, {
@@ -25,17 +28,25 @@ export async function callAccurateProxy(endpoint, body = {}) {
         ...(PROXY_KEY ? { 'X-Hso-Proxy-Key': PROXY_KEY } : {}),
       },
       body: JSON.stringify(body),
+      signal: controller.signal,
     })
 
+    const json = await res.json().catch(() => null)
+
     if (!res.ok) {
-      return { data: null, error: `HTTP ${res.status}: ${res.statusText}` }
+      const detailedErr = json?.error || json?.message || (Array.isArray(json?.d) ? json.d.join(', ') : null)
+      return { data: json, error: detailedErr || `HTTP ${res.status}: ${res.statusText}` }
     }
 
-    const json = await res.json()
-    return { data: json, error: json.s === false ? (json.error || 'Response dari Accurate tidak valid') : null }
+    return { data: json, error: json?.s === false ? (json.error || 'Response dari Accurate tidak valid') : null }
 
   } catch (err) {
+    if (err.name === 'AbortError') {
+      return { data: null, error: `Timeout (${Math.round(timeoutMs / 1000)} detik): server Accurate/HSO Sync terlalu lama merespons` }
+    }
     return { data: null, error: err.message }
+  } finally {
+    clearTimeout(timer)
   }
 }
 

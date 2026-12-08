@@ -10,8 +10,6 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey)
 // Semua pemanggilan yang berurusan dengan Accurate Online otomatis dialihkan
 // ke VPS hso-sync.hokiindo.co.id (Indonesia) untuk respons sub-detik (300ms).
 // Supabase Cloud tetap menjadi Single Source of Truth untuk Database PostgreSQL, Auth, dan Realtime.
-const originalInvoke = supabase.functions.invoke.bind(supabase.functions)
-
 const ACCURATE_FUNCTIONS = new Set([
   'accurate-detail-so',
   'detail-so',
@@ -47,12 +45,28 @@ const ACCURATE_FUNCTIONS = new Set([
   'sync-accurate-items'
 ])
 
-supabase.functions.invoke = async function (functionName, options = {}) {
-  if (ACCURATE_FUNCTIONS.has(functionName)) {
-    const endpoint = functionName.replace(/^accurate-/, '')
-    const body = options?.body || {}
-    const res = await callAccurateProxy(endpoint, body)
-    return { data: res.data, error: res.error ? { message: res.error } : null }
-  }
-  return originalInvoke(functionName, options)
+// Penting: di @supabase/supabase-js v2, `supabase.functions` adalah getter yang selalu
+// mengembalikan instance FunctionsClient baru di setiap akses. Override getter-nya
+// agar routing ke VPS hso-sync.hokiindo.co.id benar-benar aktif untuk semua pemanggilan `.invoke()`.
+const functionsGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(supabase), 'functions')?.get
+
+if (functionsGetter) {
+  Object.defineProperty(supabase, 'functions', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const client = functionsGetter.call(supabase)
+      const originalInvoke = client.invoke.bind(client)
+      client.invoke = async function (functionName, options = {}) {
+        if (ACCURATE_FUNCTIONS.has(functionName)) {
+          const endpoint = functionName.replace(/^accurate-/, '')
+          const body = options?.body || {}
+          const res = await callAccurateProxy(endpoint, body)
+          return { data: res.data, error: res.error ? { message: res.error } : null }
+        }
+        return originalInvoke(functionName, options)
+      }
+      return client
+    }
+  })
 }

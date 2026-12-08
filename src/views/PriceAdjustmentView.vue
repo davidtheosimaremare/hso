@@ -43,7 +43,7 @@ import {
 } from 'lucide-vue-next'
 
 // --- ACCURATE ITEMS COMPOSABLE ---
-const { items: accurateItems, fetchItems, isLoading: isCatalogLoading } = useAccurateItems()
+const { items: accurateItems, fetchItems, syncItems, syncProgress, isLoading: isCatalogLoading } = useAccurateItems()
 
 // --- USER & AUTH STATE ---
 const currentUserEmail = ref('')
@@ -167,6 +167,8 @@ const handleOutsideClick = (e) => {
 }
 
 // --- UI / MODAL STATES ---
+const activeTab = ref('CATALOG') // 'CATALOG' | 'FAILED' | 'UNMATCHED'
+const failedSearchQuery = ref('')
 const isUploading = ref(false)
 const isManualModalOpen = ref(false)
 const isEditModalOpen = ref(false)
@@ -175,7 +177,248 @@ const isBulkPasteModalOpen = ref(false)
 const isHistoryModalOpen = ref(false)
 const isSubmittingSingle = ref({}) // map of row id -> boolean
 const isBulkSubmitting = ref(false)
-const bulkProgress = ref({ current: 0, total: 0, percent: 0 })
+const isBulkCancelRequested = ref(false)
+const bulkElapsedSec = ref(0)
+let bulkTimerInterval = null
+const bulkProgress = ref({ current: 0, total: 0, percent: 0, success: 0, failed: 0, statusText: '' })
+
+const cancelBulkSubmit = () => {
+  if (!isBulkSubmitting.value) {
+    isBulkModalOpen.value = false
+    return
+  }
+  isBulkCancelRequested.value = true
+  bulkProgress.value.statusText = 'Menghentikan setelah batch saat ini selesai...'
+}
+
+// --- FAILED PUSH ITEMS (TAB TERPISAH, PERSISTED DI LOCALSTORAGE) ---
+const STORAGE_KEY_FAILED_PUSH = 'price_adjustment_failed_pushes'
+
+const loadFailedPushItems = () => {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_FAILED_PUSH)
+    if (saved) {
+      const parsed = JSON.parse(saved)
+      if (Array.isArray(parsed)) return parsed
+    }
+  } catch {}
+  return []
+}
+
+const failedPushItems = ref(loadFailedPushItems())
+
+const saveFailedPushItems = () => {
+  try {
+    localStorage.setItem(STORAGE_KEY_FAILED_PUSH, JSON.stringify(failedPushItems.value))
+  } catch {}
+}
+
+const decodeHtmlEntities = (str) => {
+  if (!str) return ''
+  return String(str)
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+}
+
+const classifyFailReason = (reason) => {
+  const lower = (reason || '').toLowerCase()
+  if (lower.includes('non aktif') || lower.includes('non-aktif') || lower.includes('suspended') || lower.includes('tidak aktif')) {
+    return { code: 'NON_AKTIF', label: 'Barang Non Aktif' }
+  }
+  if (lower.includes('tidak ditemukan') || lower.includes('not found')) {
+    return { code: 'NOT_FOUND', label: 'Tidak Ditemukan' }
+  }
+  if (lower.includes('timeout') || lower.includes('504') || lower.includes('network')) {
+    return { code: 'TIMEOUT', label: 'Timeout / Jaringan' }
+  }
+  return { code: 'REJECTED', label: 'Ditolak Accurate' }
+}
+
+const addFailedPushItem = (item, targetPrice, rawReason) => {
+  const cleanReason = decodeHtmlEntities(rawReason || 'Gagal menyimpan ke Accurate')
+  const classified = classifyFailReason(cleanReason)
+  const record = {
+    id: item.id || `fail-${item.sku}`,
+    sku: item.sku,
+    itemName: item.itemName || item.sku,
+    defaultPrice: item.defaultPrice || 0,
+    activePrice: item.activePrice || 0,
+    targetPrice: targetPrice || item.pendingNewPrice || 0,
+    reason: cleanReason,
+    reasonCode: classified.code,
+    reasonLabel: classified.label,
+    failedAt: new Date().toISOString()
+  }
+  const existingIdx = failedPushItems.value.findIndex(f => f.sku === item.sku)
+  if (existingIdx >= 0) {
+    failedPushItems.value.splice(existingIdx, 1, record)
+  } else {
+    failedPushItems.value.unshift(record)
+  }
+  saveFailedPushItems()
+}
+
+const removeFailedPushItem = (sku) => {
+  const idx = failedPushItems.value.findIndex(f => f.sku === sku)
+  if (idx >= 0) {
+    failedPushItems.value.splice(idx, 1)
+    saveFailedPushItems()
+  }
+}
+
+const clearFailedPushItems = () => {
+  failedPushItems.value = []
+  saveFailedPushItems()
+  showToast('Daftar barang gagal push telah dikosongkan.', 'info')
+}
+
+const filteredFailedPushItems = computed(() => {
+  const q = failedSearchQuery.value.trim().toLowerCase()
+  if (!q) return failedPushItems.value
+  return failedPushItems.value.filter(f =>
+    (f.sku || '').toLowerCase().includes(q) ||
+    (f.itemName || '').toLowerCase().includes(q) ||
+    (f.reason || '').toLowerCase().includes(q)
+  )
+})
+
+// Ekstrak item bermasalah langsung dari pesan error Accurate (misal: Barang "NAMA BARANG" berstatus Non Aktif)
+const extractOffendingItemsFromError = (rawErrorMsg, subChunk) => {
+  const cleanMsg = decodeHtmlEntities(rawErrorMsg || '')
+  const matched = []
+  const matchedIds = new Set()
+
+  // 1. Cari semua teks di dalam tanda kutip ganda "..."
+  const quotedTerms = []
+  const regex = /"([^"]+)"/g
+  let m
+  while ((m = regex.exec(cleanMsg)) !== null) {
+    const term = m[1].trim()
+    if (term.length >= 3) quotedTerms.push(term)
+  }
+
+  const norm = (s) => String(s || '').toUpperCase().replace(/\s+/g, ' ').trim()
+  const normCompact = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+
+  for (const term of quotedTerms) {
+    const normTerm = norm(term)
+    const compactTerm = normCompact(term)
+    // Prioritaskan exact match pada itemName atau sku
+    let found = subChunk.filter(it =>
+      norm(it.itemName) === normTerm ||
+      norm(it.sku) === normTerm ||
+      (compactTerm.length >= 6 && (normCompact(it.itemName) === compactTerm || normCompact(it.sku) === compactTerm))
+    )
+    // Jika tidak exact match, coba contains match
+    if (found.length === 0 && normTerm.length >= 6) {
+      found = subChunk.filter(it =>
+        norm(it.itemName).includes(normTerm) ||
+        normTerm.includes(norm(it.itemName)) ||
+        normCompact(it.itemName).includes(compactTerm) ||
+        normTerm.includes(norm(it.sku))
+      )
+    }
+    for (const f of found) {
+      if (!matchedIds.has(f.id)) {
+        matchedIds.add(f.id)
+        matched.push(f)
+      }
+    }
+  }
+
+  // 2. Fallback: cek apakah SKU langsung disebut di pesan error tanpa kutip
+  if (matched.length === 0) {
+    const normMsg = norm(cleanMsg)
+    for (const it of subChunk) {
+      if (it.sku && it.sku.length >= 5 && normMsg.includes(norm(it.sku))) {
+        if (!matchedIds.has(it.id)) {
+          matchedIds.add(it.id)
+          matched.push(it)
+        }
+      }
+    }
+  }
+
+  return matched
+}
+
+const exportFailedPushToExcel = () => {
+  if (failedPushItems.value.length === 0) {
+    showToast('Tidak ada data barang gagal push untuk diekspor.', 'info')
+    return
+  }
+  try {
+    const rows = failedPushItems.value.map((f, idx) => ({
+      'No': idx + 1,
+      'SKU / Kode Barang': f.sku,
+      'Nama Barang': f.itemName,
+      'Harga Aktif Sebelumnya': f.activePrice,
+      'Harga Target (Gagal Push)': f.targetPrice,
+      'Kategori Error': f.reasonLabel,
+      'Keterangan Detail Accurate': f.reason,
+      'Waktu Gagal': new Date(f.failedAt).toLocaleString('id-ID')
+    }))
+    const worksheet = XLSX.utils.json_to_sheet(rows)
+    worksheet['!cols'] = [
+      { wch: 6 },
+      { wch: 24 },
+      { wch: 45 },
+      { wch: 20 },
+      { wch: 22 },
+      { wch: 18 },
+      { wch: 55 },
+      { wch: 20 }
+    ]
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Gagal Push Accurate')
+    XLSX.writeFile(workbook, `Gagal_Push_Penyesuaian_Harga_${new Date().toISOString().slice(0, 10)}.xlsx`)
+    showToast(`Berhasil mengekspor ${rows.length} barang gagal push ke Excel!`, 'success')
+  } catch (e) {
+    showToast('Gagal mengekspor daftar gagal push: ' + e.message, 'error')
+  }
+}
+
+const retrySingleFailedItem = async (failedEntry) => {
+  let targetItem = catalogProducts.value.find(it => it.sku === failedEntry.sku)
+  if (!targetItem) {
+    targetItem = {
+      id: failedEntry.id,
+      sku: failedEntry.sku,
+      itemName: failedEntry.itemName,
+      defaultPrice: failedEntry.defaultPrice,
+      activePrice: failedEntry.activePrice,
+      pendingNewPrice: failedEntry.targetPrice
+    }
+  } else {
+    targetItem.pendingNewPrice = failedEntry.targetPrice
+    targetItem.hasPendingChange = true
+    targetItem.syncStatus = 'READY_TO_SUBMIT'
+  }
+  await submitSingleItem(targetItem)
+}
+
+const retryAllFailedItems = () => {
+  if (failedPushItems.value.length === 0) return
+  let queued = 0
+  for (const failedEntry of [...failedPushItems.value]) {
+    const target = catalogProducts.value.find(it => it.sku === failedEntry.sku)
+    if (target && failedEntry.targetPrice > 0) {
+      target.pendingNewPrice = failedEntry.targetPrice
+      target.hasPendingChange = true
+      target.syncStatus = 'READY_TO_SUBMIT'
+      target.errorMessage = ''
+      queued++
+    }
+  }
+  if (queued === 0) {
+    showToast('Tidak ada item gagal yang cocok di katalog saat ini untuk di-push ulang.', 'error')
+    return
+  }
+  isBulkModalOpen.value = true
+}
 
 // --- BULK PASTE / INPUT MASAL STATE ---
 const bulkPasteText = ref('')
@@ -213,20 +456,18 @@ const bulkPasteRows = computed(() => {
       rawSku = parts[0] || ''
       rawPriceStr = parts[parts.length - 1] || ''
       if (parts.length === 1) rawPriceStr = ''
+    } else if (/\s+/.test(line)) {
+      // Pisahkan berdasarkan spasi (aman untuk format harga dengan koma seperti "Rp3,175,659")
+      const parts = line.split(/\s+/)
+      rawSku = parts[0].replace(/,$/, '')
+      rawPriceStr = parts.slice(1).join('')
     } else if (line.includes(',')) {
-      // Split on first comma so prices like 1,500,000 or 150000,50 stay intact
       const commaIdx = line.indexOf(',')
       rawSku = line.slice(0, commaIdx).trim()
       rawPriceStr = line.slice(commaIdx + 1).trim()
     } else {
-      const parts = line.split(/\s+/)
-      if (parts.length >= 2) {
-        rawSku = parts[0]
-        rawPriceStr = parts.slice(1).join('')
-      } else {
-        rawSku = parts[0]
-        rawPriceStr = ''
-      }
+      rawSku = line
+      rawPriceStr = ''
     }
 
     const upperSku = rawSku.toUpperCase()
@@ -466,18 +707,20 @@ const initCatalogFromAccurate = () => {
   catalogProducts.value = list
 }
 
-// Refresh items & price adjustments directly from Accurate
+// Refresh items & price adjustments directly from Accurate via HSO Sync (hso-sync.hokiindo.co.id)
 const refreshFromAccurate = async () => {
   isRefreshingAccurate.value = true
   try {
     try {
       localStorage.removeItem('accurate_items_cache')
     } catch (e) {}
+    // Panggil HSO Sync VPS (/accurate/sync-accurate-items) untuk tarik item & harga terbaru dari Accurate
+    await syncItems()
     await fetchItems({ force: true })
     initCatalogFromAccurate()
-    showToast('Data produk & penyesuaian harga dari Accurate berhasil disegarkan!', 'success')
+    showToast('Data produk & penyesuaian harga berhasil disinkronkan dari Accurate via HSO Sync!', 'success')
   } catch (err) {
-    showToast('Gagal memuat ulang data dari Accurate: ' + err.message, 'error')
+    showToast('Gagal menyinkronkan data dari Accurate via HSO Sync: ' + err.message, 'error')
   } finally {
     isRefreshingAccurate.value = false
   }
@@ -933,7 +1176,14 @@ const submitSingleItem = async (item) => {
     })
 
     if (fnError) {
-      throw new Error(fnError.message || 'Gagal menghubungi server sinkronisasi Accurate')
+      let detailedMsg = fnError.message || 'Gagal menghubungi server sinkronisasi Accurate'
+      try {
+        if (fnError.context && typeof fnError.context.json === 'function') {
+          const errBody = await fnError.context.json()
+          if (errBody?.error) detailedMsg = errBody.error
+        }
+      } catch {}
+      throw new Error(detailedMsg)
     }
     if (!data?.success) {
       throw new Error(data?.error || 'Gagal menyimpan penyesuaian harga ke Accurate')
@@ -948,6 +1198,8 @@ const submitSingleItem = async (item) => {
     item.hasPendingChange = false
     item.pendingNewPrice = null
     item.syncStatus = 'SYNCED'
+    item.errorMessage = ''
+    removeFailedPushItem(item.sku)
 
     const diff = calculateDiff(item.defaultPrice, targetPrice)
     item.diffAmount = diff.diffAmount
@@ -977,9 +1229,11 @@ const submitSingleItem = async (item) => {
     showToast(`Harga "${item.sku}" berhasil disinkronkan ke Accurate (${spaDocNumber}): ${formatRupiah(targetPrice)}!`, 'success')
   } catch (err) {
     console.error('Submit single error:', err)
+    const cleanErr = decodeHtmlEntities(err.message || 'Gagal memperbarui harga')
     item.syncStatus = 'ERROR'
-    item.errorMessage = err.message
-    showToast(`Gagal memperbarui harga ${item.sku}: ${err.message}`, 'error')
+    item.errorMessage = cleanErr
+    addFailedPushItem(item, targetPrice, cleanErr)
+    showToast(`Gagal memperbarui harga ${item.sku}: ${cleanErr}`, 'error')
   } finally {
     isSubmittingSingle.value[item.id] = false
   }
@@ -1000,20 +1254,58 @@ const executeBulkSubmit = async () => {
   if (eligibleItems.length === 0) return
 
   isBulkSubmitting.value = true
-  bulkProgress.value = { current: 0, total: eligibleItems.length, percent: 0 }
+  isBulkCancelRequested.value = false
+  bulkElapsedSec.value = 0
+  if (bulkTimerInterval) clearInterval(bulkTimerInterval)
+  bulkTimerInterval = setInterval(() => {
+    bulkElapsedSec.value++
+  }, 1000)
+
+  bulkProgress.value = {
+    current: 0,
+    total: eligibleItems.length,
+    percent: 0,
+    success: 0,
+    failed: 0,
+    statusText: 'Memulai sinkronisasi ke Accurate Online...'
+  }
 
   let successCount = 0
   let errorCount = 0
-  const CHUNK_SIZE = 250 // Chunk to keep payload within comfortable edge function timeouts
+  let processedCount = 0
+  // Batch 100 item via VPS HSO Sync (hso-sync.hokiindo.co.id/accurate/create-spa) — cepat & aman
+  const CHUNK_SIZE = 100
   const updatedTimestamp = new Date().toISOString()
   const createdDocNumbers = new Set()
 
-  for (let i = 0; i < eligibleItems.length; i += CHUNK_SIZE) {
-    const chunk = eligibleItems.slice(i, i + CHUNK_SIZE)
-    chunk.forEach(it => { it.syncStatus = 'SUBMITTING' })
+  const syncProgressUI = (statusText) => {
+    bulkProgress.value = {
+      current: Math.min(processedCount, eligibleItems.length),
+      total: eligibleItems.length,
+      percent: Math.round((Math.min(processedCount, eligibleItems.length) / eligibleItems.length) * 100),
+      success: successCount,
+      failed: errorCount,
+      statusText
+    }
+  }
+
+  const markItemFailed = (item, cleanErr) => {
+    const failedPrice = item.pendingNewPrice
+    item.syncStatus = 'ERROR'
+    item.errorMessage = cleanErr
+    item.hasPendingChange = false // Keluarkan dari antrean pending agar batch lanjut & bisa dicek di tab Gagal Push
+    addFailedPushItem(item, failedPrice, cleanErr)
+    errorCount++
+    processedCount++
+  }
+
+  const submitChunkFastContinue = async (subChunk, batchLabel = '') => {
+    if (!subChunk || subChunk.length === 0 || isBulkCancelRequested.value) return
+    subChunk.forEach(it => { it.syncStatus = 'SUBMITTING' })
+    syncProgressUI(`Mengirim ${subChunk.length} item${batchLabel ? ` (${batchLabel})` : ''} ke Accurate...`)
 
     try {
-      const payloadItems = chunk.map(it => ({
+      const payloadItems = subChunk.map(it => ({
         sku: it.sku,
         price: it.pendingNewPrice,
         defaultPrice: it.defaultPrice,
@@ -1029,7 +1321,14 @@ const executeBulkSubmit = async () => {
       })
 
       if (fnError) {
-        throw new Error(fnError.message || 'Gagal menghubungi server Accurate')
+        let detailedMsg = fnError.message || 'Gagal menghubungi server Accurate'
+        try {
+          if (fnError.context && typeof fnError.context.json === 'function') {
+            const errBody = await fnError.context.json()
+            if (errBody?.error) detailedMsg = errBody.error
+          }
+        } catch {}
+        throw new Error(detailedMsg)
       }
       if (!data?.success) {
         throw new Error(data?.error || 'Gagal menyimpan penyesuaian harga ke Accurate')
@@ -1043,7 +1342,7 @@ const executeBulkSubmit = async () => {
       }
 
       // Update chunk items locally
-      for (const item of chunk) {
+      for (const item of subChunk) {
         const targetPrice = item.pendingNewPrice
         item.adjustedPrice = targetPrice
         item.activePrice = targetPrice
@@ -1051,12 +1350,15 @@ const executeBulkSubmit = async () => {
         item.hasPendingChange = false
         item.pendingNewPrice = null
         item.syncStatus = 'SYNCED'
+        item.errorMessage = ''
+        removeFailedPushItem(item.sku)
 
         const diff = calculateDiff(item.defaultPrice, targetPrice)
         item.diffAmount = diff.diffAmount
         item.diffPercent = diff.diffPercent
         item.priceStatus = targetPrice > item.defaultPrice ? 'UP' : targetPrice < item.defaultPrice ? 'DOWN' : 'SAME'
         successCount++
+        processedCount++
 
         // Update in memory
         if (Array.isArray(accurateItems.value)) {
@@ -1075,17 +1377,59 @@ const executeBulkSubmit = async () => {
           }
         }
       }
-    } catch (err) {
-      console.error('Bulk chunk error:', err)
-      chunk.forEach(item => {
-        item.syncStatus = 'ERROR'
-        item.errorMessage = err.message
-        errorCount++
-      })
-    }
 
-    bulkProgress.value.current = Math.min(i + CHUNK_SIZE, eligibleItems.length)
-    bulkProgress.value.percent = Math.round((bulkProgress.value.current / eligibleItems.length) * 100)
+      syncProgressUI(`Berhasil memproses ${processedCount} dari ${eligibleItems.length} item...`)
+    } catch (err) {
+      const cleanErr = decodeHtmlEntities(err.message || 'Gagal submit ke Accurate')
+      const isTimeoutErr = /504|524|timeout|gateway|failed to fetch|network/i.test(cleanErr)
+
+      // FAST PATH: Ekstrak langsung item bermasalah dari pesan error Accurate (misal: Barang "XYZ" berstatus Non Aktif)
+      // Lalu langsung lewati item tersebut & lanjutkan sisa batch dalam 1 kali kirim!
+      if (subChunk.length > 1 && !isTimeoutErr) {
+        const offendingItems = extractOffendingItemsFromError(cleanErr, subChunk)
+        if (offendingItems.length > 0 && offendingItems.length < subChunk.length) {
+          const offendingIds = new Set(offendingItems.map(it => it.id))
+          for (const badItem of offendingItems) {
+            markItemFailed(badItem, cleanErr)
+          }
+          const remainingChunk = subChunk.filter(it => !offendingIds.has(it.id))
+          syncProgressUI(`Melewati ${offendingItems.length} barang ditolak Accurate, melanjutkan ${remainingChunk.length} barang lainnya...`)
+          await submitChunkFastContinue(remainingChunk, batchLabel)
+          return
+        }
+
+        // FALLBACK: Jika pesan error validasi tidak menyebut nama/SKU spesifik, pecah jadi dua
+        const mid = Math.ceil(subChunk.length / 2)
+        syncProgressUI(`Memecah batch ${subChunk.length} item untuk melewati item bermasalah...`)
+        await submitChunkFastContinue(subChunk.slice(0, mid), batchLabel)
+        await submitChunkFastContinue(subChunk.slice(mid), batchLabel)
+      } else if (isTimeoutErr && subChunk.length > 10) {
+        // Jika timeout (504/524), kecilkan ukuran batch sekali saja ke 15 item agar tidak menggantung
+        const half = Math.ceil(subChunk.length / 2)
+        syncProgressUI(`Server lambat (${cleanErr}), mencoba ulang dengan batch lebih kecil (${half} item)...`)
+        await submitChunkFastContinue(subChunk.slice(0, half), batchLabel)
+        await submitChunkFastContinue(subChunk.slice(half), batchLabel)
+      } else {
+        console.error('Batch/Item submit error:', subChunk.map(s => s.sku), cleanErr)
+        for (const item of subChunk) {
+          markItemFailed(item, cleanErr)
+        }
+        syncProgressUI(`${subChunk.length} item dilewati ke tab Gagal Push, melanjutkan...`)
+      }
+    }
+  }
+
+  const totalBatches = Math.ceil(eligibleItems.length / CHUNK_SIZE)
+  for (let i = 0; i < eligibleItems.length; i += CHUNK_SIZE) {
+    if (isBulkCancelRequested.value) break
+    const batchNum = Math.floor(i / CHUNK_SIZE) + 1
+    const chunk = eligibleItems.slice(i, i + CHUNK_SIZE)
+    await submitChunkFastContinue(chunk, `Batch ${batchNum}/${totalBatches}`)
+  }
+
+  if (bulkTimerInterval) {
+    clearInterval(bulkTimerInterval)
+    bulkTimerInterval = null
   }
 
   // Persist cache
@@ -1093,14 +1437,19 @@ const executeBulkSubmit = async () => {
     localStorage.setItem('accurate_items_cache', JSON.stringify(accurateItems.value))
   } catch (e) {}
 
+  const wasCancelled = isBulkCancelRequested.value
   isBulkSubmitting.value = false
+  isBulkCancelRequested.value = false
   isBulkModalOpen.value = false
 
   const docListStr = Array.from(createdDocNumbers).join(', ')
-  if (errorCount === 0) {
+  if (wasCancelled) {
+    showToast(`Proses dihentikan: ${successCount} item sudah berhasil tersimpan${errorCount > 0 ? `, ${errorCount} item gagal` : ''}. Sisa item masih tersimpan di antrean Perlu Submit.`, 'info')
+  } else if (errorCount === 0) {
     showToast(`Berhasil memperbarui ${successCount} harga produk di Accurate Online${docListStr ? ` (Dokumen SPA: ${docListStr})` : ''}!`, 'success')
   } else {
-    showToast(`Selesai: ${successCount} berhasil diperbarui${docListStr ? ` (${docListStr})` : ''}, ${errorCount} gagal.`, 'info')
+    activeTab.value = 'FAILED'
+    showToast(`Selesai: ${successCount} berhasil${docListStr ? ` (${docListStr})` : ''}, ${errorCount} gagal — lihat detailnya di tab "Gagal Push".`, 'info')
   }
 }
 
@@ -1218,7 +1567,7 @@ onUnmounted(() => {
             title="Tarik data produk dan harga penyesuaian terbaru dari Accurate"
           >
             <RefreshCw class="w-4 h-4 text-emerald-600 dark:text-emerald-400" :class="isRefreshingAccurate ? 'animate-spin' : ''" />
-            <span>{{ isRefreshingAccurate ? 'Memperbarui...' : 'Refresh Accurate' }}</span>
+            <span>{{ isRefreshingAccurate ? `Menyinkronkan... ${syncProgress > 0 ? syncProgress + '%' : ''}` : 'Refresh Accurate' }}</span>
           </button>
 
           <!-- Input Masal (Paste SKU + Harga) -->
@@ -1268,7 +1617,7 @@ onUnmounted(() => {
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
       <!-- Total Produk Siemens -->
       <div 
-        @click="priceStatusFilter = 'ALL'"
+        @click="activeTab = 'CATALOG'; priceStatusFilter = 'ALL'"
         class="cursor-pointer bg-white dark:bg-slate-900 border rounded-xl p-3.5 transition-all hover:border-slate-400 dark:hover:border-slate-600"
         :class="priceStatusFilter === 'ALL' ? 'border-slate-900 dark:border-white ring-1 ring-slate-900 dark:ring-white' : 'border-slate-200 dark:border-slate-800'"
       >
@@ -1340,7 +1689,7 @@ onUnmounted(() => {
 
       <!-- Perlu Submit / Baru Diedit -->
       <div 
-        @click="priceStatusFilter = 'NEED_SUBMIT'"
+        @click="activeTab = 'CATALOG'; priceStatusFilter = 'NEED_SUBMIT'"
         class="cursor-pointer bg-white dark:bg-slate-900 border rounded-xl p-3.5 transition-all hover:border-amber-400"
         :class="priceStatusFilter === 'NEED_SUBMIT' ? 'border-amber-500 ring-1 ring-amber-500 bg-amber-50/20' : 'border-slate-200 dark:border-slate-800'"
       >
@@ -1356,12 +1705,31 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <!-- Gagal Push (Prioritas Tinggi jika ada) -->
+      <div 
+        v-if="failedPushItems.length > 0"
+        @click="activeTab = 'FAILED'"
+        class="cursor-pointer bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 rounded-xl p-3.5 transition-all hover:border-rose-400"
+        :class="activeTab === 'FAILED' ? 'ring-2 ring-rose-500' : ''"
+      >
+        <div class="flex items-center justify-between text-xs text-rose-700 dark:text-rose-400 font-bold">
+          <span>Gagal Push</span>
+          <AlertCircle class="w-4 h-4 text-rose-500" />
+        </div>
+        <div class="mt-1.5 text-xl font-bold text-rose-700 dark:text-rose-300">
+          {{ failedPushItems.length }}
+        </div>
+        <div class="mt-0.5 text-[10px] text-rose-600 dark:text-rose-400 font-medium">
+          Klik untuk cek alasan &amp; retry
+        </div>
+      </div>
+
       <!-- Belum di Accurate (Unmatched Excel) -->
       <div 
-        v-if="stats.unmatchedCount > 0"
-        @click="priceStatusFilter = 'UNMATCHED'"
+        v-else-if="stats.unmatchedCount > 0"
+        @click="activeTab = 'UNMATCHED'"
         class="cursor-pointer bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 rounded-xl p-3.5 transition-all"
-        :class="priceStatusFilter === 'UNMATCHED' ? 'ring-1 ring-rose-500' : ''"
+        :class="activeTab === 'UNMATCHED' ? 'ring-1 ring-rose-500' : ''"
       >
         <div class="flex items-center justify-between text-xs text-rose-700 dark:text-rose-400 font-bold">
           <span>Belum di Accurate</span>
@@ -1447,6 +1815,61 @@ onUnmounted(() => {
 
     <!-- MAIN PRODUCT & PRICE TABLE -->
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+      <!-- TAB NAVIGATION BAR -->
+      <div class="flex flex-wrap items-center gap-1 px-4 pt-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80">
+        <button
+          @click="activeTab = 'CATALOG'"
+          class="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold border-b-2 transition-colors -mb-px"
+          :class="activeTab === 'CATALOG'
+            ? 'border-emerald-600 text-emerald-700 dark:text-emerald-400 bg-white dark:bg-slate-900 rounded-t-xl'
+            : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'"
+        >
+          <Package class="w-4 h-4" />
+          <span>Katalog &amp; Penyesuaian Harga</span>
+          <span class="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
+            {{ stats.total }}
+          </span>
+        </button>
+
+        <button
+          @click="activeTab = 'FAILED'"
+          class="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold border-b-2 transition-colors -mb-px"
+          :class="activeTab === 'FAILED'
+            ? 'border-rose-600 text-rose-700 dark:text-rose-400 bg-white dark:bg-slate-900 rounded-t-xl'
+            : failedPushItems.length > 0
+              ? 'border-transparent text-rose-600 dark:text-rose-400 hover:bg-rose-50/60 dark:hover:bg-rose-950/30 rounded-t-xl'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'"
+        >
+          <AlertCircle class="w-4 h-4" />
+          <span>Gagal Push</span>
+          <span
+            class="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold"
+            :class="failedPushItems.length > 0
+              ? 'bg-rose-600 text-white'
+              : 'bg-slate-100 dark:bg-slate-800 text-slate-500'"
+          >
+            {{ failedPushItems.length }}
+          </span>
+        </button>
+
+        <button
+          v-if="pendingExcelUnmatched.length > 0"
+          @click="activeTab = 'UNMATCHED'"
+          class="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold border-b-2 transition-colors -mb-px"
+          :class="activeTab === 'UNMATCHED'
+            ? 'border-amber-600 text-amber-700 dark:text-amber-400 bg-white dark:bg-slate-900 rounded-t-xl'
+            : 'border-transparent text-amber-700 dark:text-amber-400 hover:bg-amber-50/60 rounded-t-xl'"
+        >
+          <HelpCircle class="w-4 h-4" />
+          <span>Belum di Accurate</span>
+          <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500 text-white">
+            {{ pendingExcelUnmatched.length }}
+          </span>
+        </button>
+      </div>
+
+      <!-- TAB 1: KATALOG & PENYESUAIAN HARGA -->
+      <template v-if="activeTab === 'CATALOG'">
       <!-- TABLE TOOLBAR -->
       <div class="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -1696,9 +2119,9 @@ onUnmounted(() => {
 
           <button
             v-if="stats.unmatchedCount > 0"
-            @click="priceStatusFilter = 'UNMATCHED'"
+            @click="activeTab = 'UNMATCHED'"
             class="px-2.5 py-1 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5"
-            :class="priceStatusFilter === 'UNMATCHED' ? 'bg-rose-600 text-white' : 'bg-rose-50 text-rose-700 border border-rose-200'"
+            :class="activeTab === 'UNMATCHED' ? 'bg-rose-600 text-white' : 'bg-rose-50 text-rose-700 border border-rose-200'"
           >
             <AlertCircle class="w-3.5 h-3.5" />
             <span>Belum di Accurate ({{ stats.unmatchedCount }})</span>
@@ -1869,8 +2292,20 @@ onUnmounted(() => {
 
               <!-- Status Harga Badge -->
               <td v-if="visibleColumns.status" class="py-3 px-3.5 text-center">
+                <div v-if="item.syncStatus === 'ERROR'" class="flex flex-col items-center gap-0.5">
+                  <span
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-300 border border-rose-200"
+                    :title="item.errorMessage"
+                  >
+                    <AlertCircle class="w-2.5 h-2.5" />
+                    Gagal Submit
+                  </span>
+                  <span v-if="item.errorMessage" class="text-[9px] text-rose-500 max-w-[160px] truncate" :title="item.errorMessage">
+                    {{ item.errorMessage }}
+                  </span>
+                </div>
                 <span 
-                  v-if="item.hasPendingChange"
+                  v-else-if="item.hasPendingChange"
                   class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200"
                 >
                   <Clock class="w-2.5 h-2.5" />
@@ -1928,6 +2363,191 @@ onUnmounted(() => {
           </tbody>
         </table>
       </div>
+      </template>
+
+      <!-- TAB 2: DAFTAR BARANG GAGAL PUSH -->
+      <template v-else-if="activeTab === 'FAILED'">
+        <div class="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-rose-50/30 dark:bg-rose-950/10">
+          <div class="flex-1 space-y-1">
+            <div class="flex items-center gap-2">
+              <h3 class="text-sm font-bold text-slate-900 dark:text-white">
+                Barang Gagal Push ke Accurate ({{ failedPushItems.length }})
+              </h3>
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              Barang di bawah dilewati otomatis agar proses push masal tetap lanjut. Cek keterangannya (misal: aktifkan kembali barang Non Aktif di Accurate), lalu klik <strong>Push Ulang</strong>.
+            </p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative w-full sm:w-56">
+              <Search class="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+              <input
+                v-model="failedSearchQuery"
+                type="text"
+                placeholder="Cari SKU / alasan gagal..."
+                class="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+
+            <button
+              v-if="failedPushItems.length > 0"
+              @click="exportFailedPushToExcel"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 transition-colors"
+            >
+              <FileSpreadsheet class="w-3.5 h-3.5 text-emerald-600" />
+              <span>Ekspor Excel</span>
+            </button>
+
+            <button
+              v-if="failedPushItems.length > 0"
+              @click="retryAllFailedItems"
+              :disabled="isBulkSubmitting"
+              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white transition-colors shadow-sm disabled:opacity-50"
+            >
+              <RefreshCw class="w-3.5 h-3.5" :class="isBulkSubmitting ? 'animate-spin' : ''" />
+              <span>Push Ulang Semua ({{ failedPushItems.length }})</span>
+            </button>
+
+            <button
+              v-if="failedPushItems.length > 0"
+              @click="clearFailedPushItems"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 transition-colors"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+              <span>Kosongkan</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto">
+          <div v-if="filteredFailedPushItems.length === 0" class="py-14 text-center text-slate-400">
+            <CheckCircle2 class="w-9 h-9 mx-auto mb-2 text-emerald-500 opacity-80" />
+            <p class="text-sm font-semibold text-slate-700 dark:text-slate-200">
+              {{ failedPushItems.length === 0 ? 'Tidak ada barang gagal push!' : 'Tidak ada hasil pencarian pada daftar gagal push.' }}
+            </p>
+            <p class="text-xs text-slate-400 mt-1">
+              {{ failedPushItems.length === 0 ? 'Semua penyesuaian harga berhasil tersimpan ke Accurate Online.' : 'Coba ubah kata kunci pencarian.' }}
+            </p>
+          </div>
+
+          <table v-else class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 text-slate-500 uppercase tracking-wider text-[10px]">
+                <th class="py-3 px-3.5 w-10 text-center">#</th>
+                <th class="py-3 px-3.5 min-w-[170px]">SKU / Kode Barang</th>
+                <th class="py-3 px-3.5 min-w-[220px]">Nama Barang</th>
+                <th class="py-3 px-3.5 text-right min-w-[130px]">Harga Aktif</th>
+                <th class="py-3 px-3.5 text-right min-w-[135px]">Harga Target</th>
+                <th class="py-3 px-3.5 min-w-[280px]">Keterangan / Alasan Gagal</th>
+                <th class="py-3 px-3.5 text-center min-w-[140px]">Aksi</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              <tr
+                v-for="(f, idx) in filteredFailedPushItems"
+                :key="f.sku"
+                class="hover:bg-rose-50/30 dark:hover:bg-rose-950/10 transition-colors"
+              >
+                <td class="py-3 px-3.5 text-center font-mono text-slate-400 text-[11px]">{{ idx + 1 }}</td>
+                <td class="py-3 px-3.5">
+                  <div class="font-mono font-bold text-slate-900 dark:text-white">{{ f.sku }}</div>
+                  <div class="text-[10px] text-slate-400 mt-0.5">
+                    {{ new Date(f.failedAt).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) }}
+                  </div>
+                </td>
+                <td class="py-3 px-3.5 text-slate-700 dark:text-slate-300 font-medium">
+                  <div class="line-clamp-2">{{ f.itemName }}</div>
+                </td>
+                <td class="py-3 px-3.5 text-right font-mono text-slate-500">
+                  {{ formatRupiah(f.activePrice) }}
+                </td>
+                <td class="py-3 px-3.5 text-right font-mono font-bold text-amber-600 dark:text-amber-400">
+                  {{ formatRupiah(f.targetPrice) }}
+                </td>
+                <td class="py-3 px-3.5">
+                  <div class="space-y-1">
+                    <span
+                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border"
+                      :class="f.reasonCode === 'NON_AKTIF'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800'
+                        : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800'"
+                    >
+                      <AlertCircle class="w-3 h-3" />
+                      {{ f.reasonLabel }}
+                    </span>
+                    <p class="text-[11px] text-rose-700 dark:text-rose-300 leading-relaxed whitespace-normal">
+                      {{ f.reason }}
+                    </p>
+                  </div>
+                </td>
+                <td class="py-3 px-3.5 text-center">
+                  <div class="flex items-center justify-center gap-1.5">
+                    <button
+                      @click="retrySingleFailedItem(f)"
+                      :disabled="isSubmittingSingle[f.id]"
+                      class="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors disabled:opacity-50"
+                      title="Coba push ulang item ini ke Accurate"
+                    >
+                      <RefreshCw class="w-3 h-3" :class="isSubmittingSingle[f.id] ? 'animate-spin' : ''" />
+                      <span>Push Ulang</span>
+                    </button>
+                    <button
+                      @click="removeFailedPushItem(f.sku)"
+                      class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+                      title="Hapus dari daftar gagal push"
+                    >
+                      <Trash2 class="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+
+      <!-- TAB 3: BARANG BELUM TERDAFTAR DI ACCURATE -->
+      <template v-else-if="activeTab === 'UNMATCHED'">
+        <div class="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-amber-50/30 dark:bg-amber-950/10">
+          <div>
+            <h3 class="text-sm font-bold text-slate-900 dark:text-white">
+              SKU Belum Terdaftar di Katalog Accurate ({{ pendingExcelUnmatched.length }})
+            </h3>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Item dari Excel / Input Masal ini belum ditemukan di katalog Accurate HSO. Anda dapat mengekspornya ke template impor Accurate.
+            </p>
+          </div>
+          <button
+            @click="exportUnmatchedForAccurateImport"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-amber-600 hover:bg-amber-700 text-white transition-colors shadow-sm shrink-0"
+          >
+            <Download class="w-3.5 h-3.5" />
+            <span>Ekspor Template Impor Accurate</span>
+          </button>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 text-slate-500 uppercase tracking-wider text-[10px]">
+                <th class="py-3 px-3.5 w-10 text-center">#</th>
+                <th class="py-3 px-3.5">SKU / Kode Barang</th>
+                <th class="py-3 px-3.5 text-right">Harga Baru</th>
+                <th class="py-3 px-3.5">Keterangan</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              <tr v-for="(u, idx) in pendingExcelUnmatched" :key="`${u.sku}-${idx}`" class="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                <td class="py-2.5 px-3.5 text-center font-mono text-slate-400">{{ idx + 1 }}</td>
+                <td class="py-2.5 px-3.5 font-mono font-bold text-slate-900 dark:text-white">{{ u.sku }}</td>
+                <td class="py-2.5 px-3.5 text-right font-mono font-semibold text-slate-700 dark:text-slate-200">{{ formatRupiah(u.newPrice) }}</td>
+                <td class="py-2.5 px-3.5 text-rose-600 dark:text-rose-400 text-[11px]">Belum terdaftar di master barang Accurate (atau belum ter-sync)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
     </div>
 
     <!-- MODAL: BULK PASTE & LIVE PREVIEW -->
@@ -2266,30 +2886,36 @@ onUnmounted(() => {
           </div>
           <div class="text-[11px] text-slate-500 flex items-start gap-1.5 pt-1.5 border-t border-slate-200/60 dark:border-slate-700/60">
             <Info class="w-3.5 h-3.5 text-blue-500 shrink-0 mt-0.5" />
-            <span>Maksimal 1.000 item per Dokumen SPA Accurate. Sistem otomatis mengisi dokumen terbuka atau membuat dokumen baru jika kuota 1.000 item tercapai.</span>
+            <span>Dikirim langsung via VPS HSO Sync per batch 100 item. Jika ada barang ditolak Accurate (misal Non Aktif), barang tersebut otomatis dilewati &amp; dicatat di tab <strong>Gagal Push</strong> agar sisa barang langsung lanjut.</span>
           </div>
         </div>
 
         <div v-if="isBulkSubmitting" class="space-y-2 pt-2">
-          <div class="flex items-center justify-between text-xs text-slate-600">
-            <span>Memproses sinkronisasi...</span>
-            <span class="font-mono font-bold">{{ bulkProgress.current }} / {{ bulkProgress.total }} ({{ bulkProgress.percent }}%)</span>
+          <div class="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+            <span class="truncate pr-2">{{ bulkProgress.statusText || 'Memproses sinkronisasi...' }}</span>
+            <span class="font-mono font-bold shrink-0">{{ bulkProgress.current }} / {{ bulkProgress.total }} ({{ bulkProgress.percent }}%)</span>
           </div>
-          <div class="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden">
+          <div class="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-2.5 overflow-hidden">
             <div 
               class="bg-emerald-500 h-2.5 transition-all duration-300 rounded-full"
               :style="{ width: `${bulkProgress.percent}%` }"
             ></div>
           </div>
+          <div class="flex items-center justify-between text-[11px] pt-0.5">
+            <div class="flex items-center gap-3">
+              <span class="text-emerald-600 dark:text-emerald-400 font-semibold">Berhasil: {{ bulkProgress.success }}</span>
+              <span v-if="bulkProgress.failed > 0" class="text-rose-600 dark:text-rose-400 font-semibold">Gagal / Dilewati: {{ bulkProgress.failed }}</span>
+            </div>
+            <span class="font-mono text-slate-400">{{ bulkElapsedSec }} dtk</span>
+          </div>
         </div>
 
         <div class="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
           <button
-            @click="isBulkModalOpen = false"
-            :disabled="isBulkSubmitting"
-            class="px-4 py-2 text-xs font-semibold rounded-xl border border-slate-200 text-slate-700"
+            @click="cancelBulkSubmit"
+            class="px-4 py-2 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
           >
-            Batal
+            {{ isBulkSubmitting ? (isBulkCancelRequested ? 'Menghentikan...' : 'Hentikan') : 'Batal' }}
           </button>
           <button
             @click="executeBulkSubmit"

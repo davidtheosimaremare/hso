@@ -695,20 +695,31 @@ export function useAccurateItems() {
         'Content-Type': 'application/json'
       }
 
-      syncProgress.value = 30
-      // Call edge function if available
+      syncProgress.value = 10
+      // Loop semua halaman dari HSO Sync (/accurate/sync-accurate-items) agar seluruh katalog Accurate tersinkron
       try {
+        const proxyKey = import.meta.env.VITE_HSO_PROXY_KEY || ''
+        if (proxyKey) headers['X-Hso-Proxy-Key'] = proxyKey
         const syncUrl = `${import.meta.env.VITE_ACCURATE_SYNC_URL || 'https://hso-sync.hokiindo.co.id'}/accurate/sync-accurate-items`
-        const res = await fetch(syncUrl, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ page: 1 })
-        })
-        if (res.ok) {
-          syncProgress.value = 80
+
+        let page = 1
+        let hasMore = true
+        const MAX_PAGES = 150
+
+        while (hasMore && page <= MAX_PAGES) {
+          const res = await fetch(syncUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ page })
+          })
+          if (!res.ok) break
+          const json = await res.json().catch(() => ({}))
+          hasMore = Boolean(json.hasMore)
+          page = json.nextPage || (page + 1)
+          syncProgress.value = Math.min(85, 10 + Math.round((page / 30) * 75))
         }
       } catch (fnErr) {
-        console.warn('Edge function sync notice:', fnErr.message)
+        console.warn('HSO Sync items notice:', fnErr.message)
       }
 
       // Re-fetch items from DB

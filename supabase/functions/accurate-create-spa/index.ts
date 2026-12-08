@@ -244,45 +244,60 @@ serve(async (req) => {
       })
     }
 
-    // 4. Update Supabase database (accurate_items table & audit logs)
+    // 4. Update Supabase database (accurate_items table & audit logs) — BATCHED for speed
     const primaryDocNumber = processedDocuments[0]?.number || 'SPA.HSO'
     const nowIso = new Date().toISOString()
 
-    for (const it of validItems) {
-      try {
-        const { data: existingRow } = await supabase
-          .from('accurate_items')
-          .select('specs, base_price')
-          .eq('item_no', it.sku)
-          .maybeSingle()
+    try {
+      const allSkus = validItems.map(it => it.sku)
+      const { data: existingRows } = await supabase
+        .from('accurate_items')
+        .select('item_no, specs, base_price')
+        .in('item_no', allSkus)
 
-        const currentSpecs = (existingRow?.specs && typeof existingRow.specs === 'object') ? existingRow.specs : {}
-        const existingBasePrice = Number(existingRow?.base_price) || Number(it.defaultPrice) || 0
-
-        const updateData: any = {
-          unit_price: it.price,
-          updated_at: nowIso,
-          specs: {
-            ...currentSpecs,
-            adjusted_price: it.price,
-            base_price: existingBasePrice > 0 ? existingBasePrice : undefined,
-            spa_number: primaryDocNumber,
-            trans_date: todayStr,
-            has_hso_markup: true,
-            source: 'ACCURATE_SELLINGPRICE_ADJUSTMENT'
-          }
-        }
-        if (existingBasePrice > 0) {
-          updateData.base_price = existingBasePrice
-        }
-
-        await supabase
-          .from('accurate_items')
-          .update(updateData)
-          .eq('item_no', it.sku)
-      } catch (dbItemErr: any) {
-        console.warn(`Notice updating DB for ${it.sku}:`, dbItemErr.message)
+      const existingMap = new Map<string, any>()
+      for (const row of existingRows || []) {
+        if (row.item_no) existingMap.set(row.item_no.trim().toUpperCase(), row)
       }
+
+      // Parallelize updates in batches of 25 instead of sequential 1-by-1
+      const DB_CONCURRENCY = 25
+      for (let i = 0; i < validItems.length; i += DB_CONCURRENCY) {
+        const slice = validItems.slice(i, i + DB_CONCURRENCY)
+        await Promise.all(slice.map(async (it) => {
+          try {
+            const existingRow = existingMap.get(it.sku)
+            const currentSpecs = (existingRow?.specs && typeof existingRow.specs === 'object') ? existingRow.specs : {}
+            const existingBasePrice = Number(existingRow?.base_price) || Number(it.defaultPrice) || 0
+
+            const updateData: any = {
+              unit_price: it.price,
+              updated_at: nowIso,
+              specs: {
+                ...currentSpecs,
+                adjusted_price: it.price,
+                base_price: existingBasePrice > 0 ? existingBasePrice : undefined,
+                spa_number: primaryDocNumber,
+                trans_date: todayStr,
+                has_hso_markup: true,
+                source: 'ACCURATE_SELLINGPRICE_ADJUSTMENT'
+              }
+            }
+            if (existingBasePrice > 0) {
+              updateData.base_price = existingBasePrice
+            }
+
+            await supabase
+              .from('accurate_items')
+              .update(updateData)
+              .eq('item_no', it.sku)
+          } catch (dbItemErr: any) {
+            console.warn(`Notice updating DB for ${it.sku}:`, dbItemErr.message)
+          }
+        }))
+      }
+    } catch (batchDbErr: any) {
+      console.warn('Notice batch DB update:', batchDbErr.message)
     }
 
     // Insert into price_adjustment_logs
