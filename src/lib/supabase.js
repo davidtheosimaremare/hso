@@ -65,6 +65,40 @@ if (functionsGetter) {
           if ((functionName === 'accurate-print-doc' || functionName === 'print-doc') && (body.attachmentId || body.url || body.returnBase64)) {
             return originalInvoke(functionName, options)
           }
+          // Khusus get-stock-availability: gunakan Edge Function yang mengembalikan rincian lengkap
+          // (stock_warehouse, stock_sold, stock_available/ATS, stock_ordered, & references alokasi HSO/HPO).
+          // Jika gagal, fallback otomatis ke VPS HSO Sync dan normalisasi struktur `.item` -> `.data`.
+          if (functionName === 'get-stock-availability') {
+            const efRes = await originalInvoke(functionName, options)
+            if (!efRes.error && efRes.data?.s && efRes.data?.data) {
+              return efRes
+            }
+            const vpsRes = await callAccurateProxy('get-stock-availability', body)
+            if (!vpsRes.error && vpsRes.data?.s && vpsRes.data?.item) {
+              const it = vpsRes.data.item
+              const wh = Number(it.stock_warehouse) || 0
+              const ats = Number(it.available_to_sell) || 0
+              return {
+                data: {
+                  s: true,
+                  data: {
+                    item_code: it.item_no || body.item_code,
+                    item_name: it.item_name || it.item_no,
+                    unit_name: it.unit || 'Pcs',
+                    stock_warehouse: wh,
+                    stock_available: ats,
+                    stock_sold: Math.max(0, wh - ats),
+                    stock_ordered: 0,
+                    stock_ordered_total: 0,
+                    stock_received: 0,
+                    references: []
+                  }
+                },
+                error: null
+              }
+            }
+            return efRes
+          }
           const endpoint = functionName.replace(/^accurate-/, '')
           const res = await callAccurateProxy(endpoint, body)
           return { data: res.data, error: res.error ? { message: res.error } : null }
