@@ -59,8 +59,13 @@ if (functionsGetter) {
       const originalInvoke = client.invoke.bind(client)
       client.invoke = async function (functionName, options = {}) {
         if (ACCURATE_FUNCTIONS.has(functionName)) {
-          const endpoint = functionName.replace(/^accurate-/, '')
           const body = options?.body || {}
+          // Khusus accurate-print-doc: jika berupa download lampiran / returnBase64,
+          // VPS /accurate/print-doc belum mendukung attachmentId/url/returnBase64, jadi teruskan ke Edge Function accurate-print-doc (langsung ke zeus.accurate.id).
+          if ((functionName === 'accurate-print-doc' || functionName === 'print-doc') && (body.attachmentId || body.url || body.returnBase64)) {
+            return originalInvoke(functionName, options)
+          }
+          const endpoint = functionName.replace(/^accurate-/, '')
           const res = await callAccurateProxy(endpoint, body)
           return { data: res.data, error: res.error ? { message: res.error } : null }
         }
